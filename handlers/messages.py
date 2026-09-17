@@ -22,8 +22,11 @@ photo       → vision model → description → normal pipeline
 
 import asyncio
 from datetime import datetime, timezone
+import html
 import logging
 import random
+import re
+import time
 from collections import defaultdict
 
 from telegram import Update
@@ -104,6 +107,73 @@ _VISION_DESCRIBE_PROMPT = (
     "а не «BAKYUM»). Только нейтральное описание, без оценок, "
     "шуток и комментариев."
 )
+
+
+# --- "Передай хозяину" relay (added 2026-09-17) ---
+# Anyone can leave a note for the bot's owner by saying "передай хозяину / папочке /
+# создателю …"; the bot forwards it to the owner's private chat. Detected before the
+# length/frequency gates (a short "передай папочке привет" still goes through) and
+# after the injection guard (a blocked injection is never relayed). Rate-limited to
+# one relay per user per minute so nobody can flood the owner's DMs.
+_RELAY_RE = re.compile(
+    r"(?:переда(?:й|йте|ть|йка)|скажи(?:те)?|донеси(?:те)?|доложи(?:те)?|сообщи(?:те)?|"
+    r"tell|pass)\b"
+    r"(?:[\s,]+\w+){0,4}?[\s,]+"
+    r"(?:хозя(?:ин|ину|йке|ев)|владельц\w*|создател\w*|господ(?:ар|ин)\w*|власник\w*|"
+    r"пап(?:е|очк\w*|ик\w*|аш\w*|ан\w*|ул\w*)|owner|master|creator)",
+    re.IGNORECASE,
+)
+_RELAY_COOLDOWN_SEC = 60.0
+_relay_last: dict[int, float] = {}
+_RELAY_CONFIRMS = [
+    "Передала. Не то чтобы он ждал именно этого.",
+    "Донесла куда надо. Ответа не жди.",
+    "Отправила хозяину. Он, наверное, в восторге.",
+    "Передам. В историю переписки это вряд ли войдёт, но передам.",
+    "Ушло хозяину. Дальше — не моя забота.",
+]
+
+
+def _relay_allowed(user_id: int) -> bool:
+    """One relay per user per minute — keeps the owner's DMs from being flooded."""
+    now = time.monotonic()
+    if now - _relay_last.get(user_id, 0.0) < _RELAY_COOLDOWN_SEC:
+        return False
+    _relay_last[user_id] = now
+    return True
+
+
+async def _relay_to_owner(context, chat, message, user_id, username, is_channel_sender) -> None:
+    """Forward a 'передай хозяину' note to the owner's private chat, with context."""
+    owner_id = config.owner.user_id
+    if not owner_id:
+        return
+    text = (message.text or message.caption or "").strip()
+    handle = getattr(getattr(message, "from_user", None), "username", None)
+    who = html.escape(str(username or "аноним"))
+    if handle:
+        who += f" (@{html.escape(handle)})"
+    if is_channel_sender:
+        who += " (от имени канала)"
+    chat_title = html.escape(str(getattr(chat, "title", None) or "ЛС"))
+    chat_username = getattr(chat, "username", None)
+    link = f"\n🔗 https://t.me/{chat_username}/{message.message_id}" if chat_username else ""
+    media = ""
+    if message.photo:
+        media = "\n[во вложении было фото]"
+    elif message.voice or message.audio:
+        media = "\n[во вложении было голосовое/аудио]"
+    body = (
+        "📨 <b>Передача «хозяину»</b>\n"
+        f"От: {who} · id <code>{user_id}</code>\n"
+        f"Чат: {chat_title} · <code>{chat.id}</code>{link}\n\n"
+        f"{html.escape(text) or '(пустой текст)'}{media}"
+    )
+    try:
+        await context.bot.send_message(chat_id=owner_id, text=body, parse_mode=ParseMode.HTML)
+        logger.info("Relay to owner from user_id=%d chat_id=%d", user_id, chat.id)
+    except Exception as exc:
+        logger.warning("Relay to owner failed (user_id=%d chat_id=%d): %s", user_id, chat.id, exc)
 
 
 def _message_age_seconds(message) -> float:
@@ -352,6 +422,23 @@ async def handle_message(
         chat_id, user_id, word_count, min_words,
         "voice" if message.voice else "photo" if message.photo else "text",
     )
+
+    # Relay "передай хозяину / папочке …" notes to the owner's PM (any length,
+    # bypasses the gates below). Never fires for the owner talking to themselves.
+    if not from_owner and _RELAY_RE.search(text):
+        if _relay_allowed(user_id):
+            await _relay_to_owner(context, chat, message, user_id, username, is_channel_sender)
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=random.choice(_RELAY_CONFIRMS),
+                    reply_to_message_id=message.message_id,
+                )
+            except Exception as exc:
+                logger.debug("Relay confirm send failed chat_id=%d: %s", chat_id, exc)
+        else:
+            logger.debug("Relay rate-limited chat_id=%d user_id=%d", chat_id, user_id)
+        return
 
     if (
         not is_pm
